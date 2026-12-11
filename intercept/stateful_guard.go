@@ -106,7 +106,6 @@ type StatefulTargetGuard struct {
 	leases    map[string]mutationLease // taskID+"\x00"+host -> lease entry
 	baselines map[string]bool          // taskID+"\x00"+host -> true once read-only GET completed
 	now       func() time.Time
-	ttl       time.Duration
 }
 
 func NewStatefulTargetGuard() *StatefulTargetGuard {
@@ -127,16 +126,6 @@ func (g *StatefulTargetGuard) SetClock(fn func() time.Time) {
 	g.mu.Unlock()
 }
 
-// SetTTL overrides the lease heartbeat TTL on this guard instance (0 = read env).
-func (g *StatefulTargetGuard) SetTTL(d time.Duration) {
-	if g == nil {
-		return
-	}
-	g.mu.Lock()
-	g.ttl = d
-	g.mu.Unlock()
-}
-
 func (g *StatefulTargetGuard) clockNow() time.Time {
 	if g.now != nil {
 		return g.now().UTC()
@@ -145,9 +134,6 @@ func (g *StatefulTargetGuard) clockNow() time.Time {
 }
 
 func (g *StatefulTargetGuard) effectiveTTL() time.Duration {
-	if g != nil && g.ttl > 0 {
-		return g.ttl
-	}
 	return StatefulLeaseTTL()
 }
 
@@ -481,8 +467,15 @@ var (
 	mutatingMethodFlagRe = regexp.MustCompile(`(?:^|\s)(?:-X|--request|--method)\s*=*\s*\\?["']?(?i:POST|PUT|PATCH|DELETE)\b`)
 	// A short flag takes its value attached or separate (-d@body.json, -d'{}').
 	// --json, curl -T/--upload-file and wget's --post-data/--post-file send a
-	// body too. -T is read only after curl: wget -T is a timeout.
-	mutatingBodyFlagRe   = regexp.MustCompile(`(?:^|\s)(?:-d|-F|--data[\w-]*|--json|--form[\w-]*|--upload-file|--post-data|--post-file)(?:[\s=@'"{\\]|$)|\bcurl\b[^;&|]*\s-T(?:\s|$)`)
+	// body too.
+	mutatingBodyFlagRe = regexp.MustCompile(`(?:^|\s)(?:-d|-F|--data[\w-]*|--json|--form[\w-]*|--upload-file|--post-data|--post-file)(?:[\s=@'"{\\]|$)`)
+	// curl also takes the value fully attached, with no separator at all
+	// (-dfoo=1, -Tshell.php, -Ffile=@payload). Among curl's short flags only d, F
+	// and T send a body, and each is the only flag with that letter, so the
+	// letter right after the dash is unambiguous; a value that merely contains a
+	// d, F or T (-Dheaders.txt) is not. Only curl parses these as values: wget's
+	// -T is a timeout, so this stays scoped to a curl invocation.
+	curlAttachedBodyRe   = regexp.MustCompile(`\bcurl\b[^;&|]*\s-[dFT]`)
 	mutatingScriptCallRe = regexp.MustCompile(`(?i)(?:\.(?:post|put|patch|delete)\s*\(|http\.Post|method\s*[=:]\s*["'](?:POST|PUT|PATCH|DELETE)["']|urlopen\s*\([^)]*data\s*=)`)
 	scriptURLRe          = regexp.MustCompile(`(?i)https?://[^\s"'<>\\)\]]+`)
 )
@@ -547,6 +540,7 @@ func ClassifyHTTPAction(toolName string, input json.RawMessage, renderedText str
 		}
 		mutating = mutatingMethodFlagRe.MatchString(text) ||
 			mutatingBodyFlagRe.MatchString(text) ||
+			curlAttachedBodyRe.MatchString(text) ||
 			mutatingScriptCallRe.MatchString(text)
 	}
 	return hosts, mutating

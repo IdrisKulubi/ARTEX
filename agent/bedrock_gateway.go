@@ -15,6 +15,7 @@ import (
 	"sync"
 
 	"github.com/aws/aws-sdk-go-v2/aws/protocol/eventstream"
+	"golang.org/x/net/http/httpguts"
 )
 
 // BedrockGatewayHeaders are newline-separated HTTP headers, stored encrypted with
@@ -24,7 +25,7 @@ func ParseBedrockGatewayHeaders(raw string) (http.Header, error) {
 	if len(raw) > 8192 {
 		return nil, errors.New("custom headers exceed 8 KiB")
 	}
-	for _, line := range strings.Split(raw, "\n") {
+	for line := range strings.SplitSeq(raw, "\n") {
 		line = strings.TrimSuffix(line, "\r")
 		if strings.TrimSpace(line) == "" {
 			continue
@@ -35,7 +36,7 @@ func ParseBedrockGatewayHeaders(raw string) (http.Header, error) {
 		name, value, ok := strings.Cut(line, ":")
 		name = strings.TrimSpace(name)
 		value = strings.TrimSpace(value)
-		if !ok || !validHeaderName(name) || !validHeaderValue(value) {
+		if !ok || !httpguts.ValidHeaderFieldName(name) || !validHeaderValue(value) {
 			return nil, errors.New("invalid custom header")
 		}
 		switch strings.ToLower(name) {
@@ -49,18 +50,6 @@ func ParseBedrockGatewayHeaders(raw string) (http.Header, error) {
 		h.Set(name, value)
 	}
 	return h, nil
-}
-
-func validHeaderName(s string) bool {
-	if s == "" {
-		return false
-	}
-	for _, c := range []byte(s) {
-		if !(c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || strings.ContainsRune("!#$%&'*+-.^_`|~", rune(c))) {
-			return false
-		}
-	}
-	return true
 }
 
 func validHeaderValue(s string) bool {

@@ -7,6 +7,7 @@ package traffic
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
@@ -35,6 +36,7 @@ import (
 	"github.com/Autumn-27/artex/traffic/rewrite"
 	"github.com/Autumn-27/norma/permission"
 	actool "github.com/Autumn-27/norma/tool"
+	"github.com/lqqyt2423/go-mitmproxy/cert"
 	mproxy "github.com/lqqyt2423/go-mitmproxy/proxy"
 	_ "modernc.org/sqlite"
 )
@@ -276,6 +278,23 @@ type Traffic struct {
 	// transparent-passthrough paths honor it (go-mitmproxy's getUpstreamConn),
 	// so no host escapes it. Hot-swappable at runtime via SetUpstreamProxy.
 	upstream atomic.Pointer[url.URL]
+	// Upstream routes of the client connections (capture.go). conns maps the
+	// peer address of each live client connection to its ClientConn.Id, and
+	// routes maps that id to the connection's *upstreamRoute once its first
+	// request decided it. pinned holds the route PinUpstream registered for
+	// a connection that has not sent a request yet, by the same address, and
+	// pinTickets the upstreamPin of each pin by its ticket.
+	conns      sync.Map
+	routes     sync.Map
+	pinned     sync.Map
+	pinTickets sync.Map
+	// captureToken authenticates the capture marker of a sandbox egress
+	// proxy (CaptureToken).
+	captureToken string
+	// The loopback leg of PinUpstream, started on first use.
+	pinLegOnce sync.Once
+	pinLegAddr string
+	pinLegErr  error
 	// rewriteRules is the compiled snapshot of the rewrite rules, replaced as a
 	// whole by SetRewriteRules and applied by the sink (rewrite_flow.go).
 	rewriteRules atomic.Pointer[rewrite.Set]
@@ -300,6 +319,12 @@ type Traffic struct {
 
 // Open initializes the traffic tree, blob store and SQLite index under dir.
 func Open(dir, addr string) (*Traffic, error) {
+	// A symlinked dir or _ca, or a symlinked or hard-linked CA file, would lead
+	// the writes below and go-mitmproxy's own out of dir: refuse it before anything
+	// is created (cakey_unix.go).
+	if err := checkCATree(dir); err != nil {
+		return nil, fmt.Errorf("check the MITM CA directory: %w", err)
+	}
 	for _, d := range []string{dir, filepath.Join(dir, "_index"), filepath.Join(dir, "_ca")} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
 			return nil, err
@@ -326,7 +351,7 @@ func Open(dir, addr string) (*Traffic, error) {
 	if err != nil {
 		return nil, err
 	}
-	t := &Traffic{dir: dir, addr: addr, db: db, closed: make(chan struct{}), snaps: newSnapTable()}
+	t := &Traffic{dir: dir, addr: addr, db: db, closed: make(chan struct{}), snaps: newSnapTable(), captureToken: rand.Text()}
 	if err := t.initIndex(); err != nil {
 		db.Close()
 		return nil, err
@@ -336,20 +361,35 @@ func Open(dir, addr string) (*Traffic, error) {
 		t.ftsq.resume()
 	}
 
+	// Again just before the CA is loaded or created.
+	if err := checkCATree(dir); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("check the MITM CA directory: %w", err)
+	}
+	// The CA is created (if missing) and loaded here, under a verified root, never
+	// by go-mitmproxy: it would write the files by path, following a symlink or a
+	// hard link planted while it generates the key (ca.go).
+	ca, err := loadCA(dir)
+	if err != nil {
+		db.Close()
+		return nil, fmt.Errorf("load the MITM CA: %w", err)
+	}
 	p, err := mproxy.NewProxy(&mproxy.Options{
 		Addr:        addr,
 		SslInsecure: true,
-		CaRootPath:  filepath.Join(dir, "_ca"),
+		NewCaFunc:   func() (cert.CA, error) { return ca, nil },
 	})
 	if err != nil {
 		db.Close()
 		return nil, err
 	}
-	// go-mitmproxy writes the CA private key with os.Create (0666 less the umask),
-	// readable by every local user, the agents' executor included. Only the proxy
-	// in this process needs it. The certificate beside it (CACertPath) stays
-	// readable: the agents' tools trust it.
-	if err := os.Chmod(filepath.Join(dir, "_ca", "mitmproxy-ca.pem"), 0o600); err != nil {
+	// Older versions let go-mitmproxy write the CA private key with os.Create
+	// (0666 less the umask), readable by every local user, the agents' executor
+	// included. Only the proxy in this process needs it. The certificate beside it
+	// (CACertPath) stays readable: the agents' tools trust it. The key is checked
+	// through a descriptor under dir and never chmodded by path or in place
+	// (cakey_unix.go).
+	if err := restrictCAKey(dir); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("restrict the MITM CA key: %w", err)
 	}
@@ -361,7 +401,25 @@ func Open(dir, addr string) (*Traffic, error) {
 	// a direct dial. When a global egress proxy IS configured (SetUpstreamProxy),
 	// every captured request — intercepted AND transparently tunneled — is
 	// forwarded through it instead, so no host leaks the real source IP.
-	p.SetUpstreamProxy(func(*http.Request) (*url.URL, error) { return t.upstream.Load(), nil })
+	//
+	// A connection from a sandbox egress proxy, or one a panel tool pinned
+	// (capture.go), goes through its leg instead: the target is then dialled
+	// under the task policy. The egress proxy dials it from the sandbox,
+	// whatever the global proxy; a pin opens the address its policy approved
+	// from here, through the global proxy when one is set (openUpstream). The
+	// route is decided by admit on the connection's first request, which is
+	// also where a capture marker without the capture token is refused.
+	p.SetAuthProxy(t.admit)
+	p.SetUpstreamProxy(func(req *http.Request) (*url.URL, error) {
+		route, err := t.route(req)
+		if err != nil {
+			return nil, err
+		}
+		if route.leg != nil {
+			return route.leg, nil
+		}
+		return t.upstream.Load(), nil
+	})
 	// Fail-open: MITM every host by default, EXCEPT ones a prior request proved we
 	// can't intercept without breaking (see maybePassthrough). Those are tunneled
 	// transparently so the request still reaches the target instead of being killed.
@@ -541,27 +599,29 @@ func (t *Traffic) RewriteRules() *rewrite.Set { return t.rewriteRules.Load() }
 // ValidateProxyURL parses and checks a proxy URL (http/https/socks5, optional
 // user:pass), returning the parsed URL. Exposed so callers can validate a global
 // proxy before persisting it even when the traffic proxy itself is disabled.
+// Errors never quote the address (nor the url.Parse error, which does): it may
+// carry a password, and callers return them to the client.
 func ValidateProxyURL(raw string) (*url.URL, error) {
 	raw = strings.TrimSpace(raw)
 	u, err := url.Parse(raw)
 	if err != nil {
-		return nil, fmt.Errorf("parse proxy address %q: %w", raw, err)
+		return nil, errors.New("proxy address is not a valid URL")
 	}
 	switch u.Scheme {
 	case "http", "https", "socks5":
 	case "":
-		return nil, fmt.Errorf("proxy %q is missing a scheme (use http://, https://, or socks5://)", raw)
+		return nil, errors.New("proxy address is missing a scheme (use http://, https://, or socks5://)")
 	default:
-		return nil, fmt.Errorf("unsupported proxy scheme %q (use http, https, or socks5)", u.Scheme)
+		return nil, errors.New("unsupported proxy scheme (use http, https, or socks5)")
 	}
 	if u.Host == "" {
-		return nil, fmt.Errorf("proxy %q is missing a host", raw)
+		return nil, errors.New("proxy address is missing a host")
 	}
 	return u, nil
 }
 
 // CACertPath returns the PEM CA cert clients must trust to verify HTTPS through
-// the MITM proxy (go-mitmproxy writes it here on first start).
+// the MITM proxy (loadCA writes it here on first start).
 func (t *Traffic) CACertPath() string {
 	return filepath.Join(t.dir, "_ca", "mitmproxy-ca-cert.pem")
 }
@@ -1322,17 +1382,39 @@ func (t *Traffic) decodedResponseContains(id, line string) bool {
 }
 
 // decodedResponse returns the stored head and the decoded body of a compressed
-// response. ok is false when the body is not one decodeBody handles.
+// text response. ok is false when the body is not one decodeBody handles or
+// when it is binary, judged as indexBody judges it. The head is checked before
+// the spilled body is read, so an exchange with nothing to decode costs one
+// row lookup.
 func (t *Traffic) decodedResponse(id string) (head string, body []byte, ok bool) {
-	_, _, respHead, respBody, err := t.loadFullExchange(id, "")
-	if err != nil {
+	var respHead string
+	var respBody []byte
+	var respBlob sql.NullString
+	if err := t.db.QueryRow(`SELECT resp_head,resp_body,resp_blob FROM exchange_bodies WHERE id=?`, id).
+		Scan(&respHead, &respBody, &respBlob); err != nil {
 		return "", nil, false
 	}
 	_, _, headers := parseStoredResponseHead(respHead)
 	h := http.Header{}
 	h.Set("Content-Encoding", findHeaderValue(headers, "Content-Encoding"))
+	ct := findHeaderValue(headers, "Content-Type")
+	if h.Get("Content-Encoding") == "" || isBinaryBody(ct, nil) {
+		return "", nil, false
+	}
+	if respBlob.Valid && respBlob.String != "" {
+		p, err := t.blobPath(respBlob.String)
+		if err != nil {
+			return "", nil, false
+		}
+		if respBody, err = os.ReadFile(p); err != nil {
+			return "", nil, false
+		}
+	}
 	dec, ok := decodeBody(h, respBody, maxIndexBody)
-	return respHead, dec, ok
+	if !ok || isBinaryBody(ct, dec) {
+		return "", nil, false
+	}
+	return respHead, dec, true
 }
 
 // ftsFilter builds the SQL condition restricting rows to those whose indexed
@@ -1939,8 +2021,7 @@ func writeHostDeleteStageJournal(path string, journal hostDeleteStageJournal) er
 // first, and drops the staging directory once everything is home.
 func restoreTrees(stageDir string, moves []stagedTrafficPath) error {
 	var errs []error
-	for i := len(moves) - 1; i >= 0; i-- {
-		move := moves[i]
+	for _, move := range slices.Backward(moves) {
 		if _, err := os.Lstat(move.source); err == nil {
 			errs = append(errs, fmt.Errorf("restore destination already exists: %s", move.source))
 			continue
@@ -2711,7 +2792,7 @@ func (t *Traffic) Tools() []actool.CoreTool {
 				head = fmt.Sprintf("=== REWRITTEN === rewrite rules %v changed this exchange in the proxy. Shown below: the request as the client sent it and the response as the target sent it, not the rewritten values.\n\n", ruleIDs)
 			}
 			respTitle := "=== RESPONSE ==="
-			if respHead, dec, ok := t.decodedResponse(a.ID); ok && !isBinaryBody("", dec) {
+			if respHead, dec, ok := t.decodedResponse(a.ID); ok {
 				// Body search matches the decoded text, so show that text rather
 				// than the compressed bytes.
 				respTitle = "=== RESPONSE (body decoded from its Content-Encoding) ==="

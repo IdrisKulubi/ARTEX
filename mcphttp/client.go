@@ -19,6 +19,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -99,6 +100,18 @@ func normalizeHeaders(headers map[string]string) (map[string]string, error) {
 		out[clean] = value
 	}
 	return out, nil
+}
+
+// applyHeaders attaches configured headers to a request. Go's HTTP transport
+// ignores Header["Host"]; the virtual host must be set on Request.Host.
+func applyHeaders(req *http.Request, headers map[string]string) {
+	for key, value := range headers {
+		if strings.EqualFold(key, "Host") {
+			req.Host = value
+			continue
+		}
+		req.Header.Set(key, value)
+	}
 }
 
 // originKey returns the scheme, host and effective port of u, in a form two
@@ -215,9 +228,7 @@ func NewSSE(ctx context.Context, server, sseURL string, headers map[string]strin
 		return nil, err
 	}
 	req.Header.Set("Accept", "text/event-stream")
-	for k, v := range cleanHeaders {
-		req.Header.Set(k, v)
-	}
+	applyHeaders(req, cleanHeaders)
 	resp, err := hc.Do(req)
 	if err != nil {
 		cancel()
@@ -518,9 +529,7 @@ func (c *Client) Close() error {
 		return nil
 	}
 	req.Header.Set("Mcp-Session-Id", sid)
-	for k, v := range c.headers {
-		req.Header.Set(k, v)
-	}
+	applyHeaders(req, c.headers)
 	if resp, err := c.http.Do(req); err == nil {
 		resp.Body.Close()
 	}
@@ -576,9 +585,7 @@ func (c *Client) roundTrip(ctx context.Context, body rpcRequest, expectResp bool
 	if initialized && version != "" {
 		req.Header.Set("MCP-Protocol-Version", version)
 	}
-	for k, v := range c.headers {
-		req.Header.Set(k, v)
-	}
+	applyHeaders(req, c.headers)
 	if sid != "" {
 		req.Header.Set("Mcp-Session-Id", sid)
 	}
@@ -657,9 +664,7 @@ func (c *Client) legacyRoundTrip(ctx context.Context, body rpcRequest, expectRes
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
-	for k, v := range c.headers {
-		req.Header.Set(k, v)
-	}
+	applyHeaders(req, c.headers)
 	resp, err := c.http.Do(req)
 	if err != nil {
 		return nil, err
@@ -726,7 +731,10 @@ func parseSSE(r io.Reader, wantID int) (*rpcResponse, error) {
 	return nil, fmt.Errorf("mcp: no matching response in event stream")
 }
 
+// readSnippet returns the start of an error response body, quoted: the body is
+// remote input and ends up in log lines and the health status, where a raw CR
+// or LF would let the server forge a line.
 func readSnippet(r io.Reader) string {
 	b, _ := io.ReadAll(io.LimitReader(r, 2048))
-	return strings.TrimSpace(string(b))
+	return strconv.Quote(strings.TrimSpace(string(b)))
 }

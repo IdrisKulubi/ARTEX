@@ -5,11 +5,14 @@ import (
 	"encoding/json"
 	"io"
 	"log"
+	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/intercept"
 	"github.com/Autumn-27/artex/traffic"
 	"github.com/Autumn-27/norma/skill"
 	actool "github.com/Autumn-27/norma/tool"
@@ -98,7 +101,11 @@ func wireAgentAugment(pg *db.DB, skillDir string, hostTools func() ([]actool.Cor
 				// The browser MCP drives the shared browser the operator can watch and
 				// take over, instead of a private headless one (sharedbrowser.go).
 				dial, shared := m, false
-				if browser != nil && isSharedBrowserMCP(m) {
+				if browser != nil && !sandboxBlocksStdioMCP(m) && isSharedBrowserMCP(m) {
+					if agent.SandboxRequired() && !sharedBrowserAllowedInSandbox(ctx, m) {
+						log.Printf("[sandbox] skipping direct-network shared browser MCP %q (ARTEX_SANDBOX=required requires target_gate=on or explicit browser/egress proxy)", m.Name)
+						continue
+					}
 					var revoke func()
 					dial, shared, revoke = prepareSharedBrowserMCP(ctx, browser, m, browserRunInfo, browserHolder)
 					if revoke != nil {
@@ -108,14 +115,14 @@ func wireAgentAugment(pg *db.DB, skillDir string, hostTools func() ([]actool.Cor
 				}
 				cl, err := connectMCP(ctx, dial, priv)
 				if err != nil {
-					log.Printf("[mcp] %s connect failed: %v", m.Name, err)
+					logMCPFailure(m.Name, "connect", err)
 					_ = pg.UpdateMCPHealth(m.ID, false, "connect: "+err.Error())
 					continue
 				}
 				closers = append(closers, cl)
 				ts, err := cl.Tools(ctx)
 				if err != nil {
-					log.Printf("[mcp] %s tools/list failed: %v", m.Name, err)
+					logMCPFailure(m.Name, "tools/list", err)
 					_ = pg.UpdateMCPHealth(m.ID, false, "tools/list: "+err.Error())
 					continue
 				}
@@ -170,6 +177,7 @@ func wireAgentAugment(pg *db.DB, skillDir string, hostTools func() ([]actool.Cor
 						}
 					}
 				}
+				slices.Sort(reveal)
 				return actool.RenderDeferredToolsBlock(reveal)
 			}
 			// Attribution for the usage ledger: ToolAugment only gets (ctx, agentKey),
@@ -216,6 +224,8 @@ func wireAgentAugment(pg *db.DB, skillDir string, hostTools func() ([]actool.Cor
 				skillNames = append(skillNames, s.Name)
 			}
 		}
+		slices.Sort(allNames)
+		slices.Sort(globalNames)
 		def := agent.DeferredInfo{
 			Deferred:    allNames,
 			GlobalNames: globalNames,
@@ -225,6 +235,13 @@ func wireAgentAugment(pg *db.DB, skillDir string, hostTools func() ([]actool.Cor
 		}
 		return extra, def, cleanup
 	})
+}
+
+// logMCPFailure logs a failed MCP connect or tools/list. The error text can
+// carry the remote server's response, so it is quoted: a CR or LF in it must
+// not start a forged log line.
+func logMCPFailure(name, stage string, err error) {
+	log.Printf("[mcp] %s %s failed: %q", name, stage, err.Error())
 }
 
 func idSet(ids []int64) map[int64]bool {
@@ -289,6 +306,11 @@ func wireTools(pg *db.DB, domainReg map[string]actool.CoreTool) {
 		rows, err := pg.ListTools()
 		if err != nil {
 			log.Printf("[tools] failed to read tools table, passing through with code defaults: %v", err)
+			// Auto's base list is nil, and Norma reads nil as "use its own
+			// unconfined default tools". Keep it an empty list.
+			if tools == nil {
+				return []actool.CoreTool{}
+			}
 			return tools
 		}
 		byKey := make(map[string]*db.Tool, len(rows))
@@ -305,6 +327,7 @@ func wireTools(pg *db.DB, domainReg map[string]actool.CoreTool) {
 		}
 		out := tools[:0:0]
 		for _, t := range tools {
+			t = diagnoseBashTool(t)
 			row, known := byKey[t.Name()]
 			if !known { // MCP/skill/host tool: no row → untouched
 				out = append(out, t)
@@ -355,16 +378,30 @@ func wireTools(pg *db.DB, domainReg map[string]actool.CoreTool) {
 			}
 		}
 		// interactive shell: gated purely by the agent's interactive_shell flag (like
-		// web_search), NOT by tools-table binding. Orchestration-only agents (auto,
-		// mainagent) have no shell execution tools and never receive shell_* even if
-		// an older DB had interactive_shell=true. See docs/interactive-shell-design.md §14.2.
-		if agentKey != "auto" && agentKey != "mainagent" && !actool.InteractiveShellDisabled() {
+		// web_search), NOT by tools-table binding. Orchestration-only and reporting
+		// agents (auto, mainagent, reporter) have no shell execution tools and never
+		// receive shell_* even if an older DB had interactive_shell=true.
+		// In ARTEX_SANDBOX=required mode, sandbox interactive shell is opt-in via
+		// ARTEX_SANDBOX_INTERACTIVE_SHELL=1 (and excludes planner) so default
+		// sandbox deployments keep the Bash-only interception surface unchanged.
+		if agentKey != "auto" && agentKey != "mainagent" && agentKey != "reporter" && !actool.InteractiveShellDisabled() {
 			if a, err := pg.GetAgentByKey(agentKey); err == nil && a != nil && a.InteractiveShell {
-				out = append(out, actool.ShellSessionTools()...)
-				for i, t := range out {
-					if t.Name() == "Bash" {
-						out[i] = agent.DecorateTool(t, t.Description()+bashInteractiveShellNote, t.InputSchema())
-						break
+				attached := false
+				if agent.SandboxRequired() {
+					if agentKey != "planner" && agent.SandboxInteractiveShellEnabled() {
+						out = append(out, agent.SandboxShellSessionTools()...)
+						attached = true
+					}
+				} else {
+					out = append(out, actool.ShellSessionTools()...)
+					attached = true
+				}
+				if attached {
+					for i, t := range out {
+						if t.Name() == "Bash" {
+							out[i] = agent.DecorateTool(t, t.Description()+bashInteractiveShellNote, t.InputSchema())
+							break
+						}
 					}
 				}
 			}
@@ -374,12 +411,7 @@ func wireTools(pg *db.DB, domainReg map[string]actool.CoreTool) {
 }
 
 func contains(ss []string, v string) bool {
-	for _, s := range ss {
-		if s == v {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(ss, v)
 }
 
 // buildDomainReg builds a name→CoreTool registry from a server-level ToolSet
@@ -419,4 +451,25 @@ func jsonStrMap(raw json.RawMessage) map[string]string {
 		_ = json.Unmarshal(raw, &out)
 	}
 	return out
+}
+
+// sharedBrowserAllowedInSandbox requires either the task's target gate to be
+// enabled or an explicit proxy to be configured on the browser/panel before
+// attaching the opt-in panel-hosted shared browser in ARTEX_SANDBOX=required mode.
+func sharedBrowserAllowedInSandbox(ctx context.Context, m *db.MCPServer) bool {
+	if scope, ok := intercept.TargetScopeFromContext(ctx); ok && scope.Enabled != nil && scope.Enabled() {
+		return true
+	}
+	if m != nil {
+		proxy, _ := browserMCPProxy(jsonStrSlice(m.Args), jsonStrMap(m.Env))
+		if strings.TrimSpace(proxy) != "" {
+			return true
+		}
+	}
+	for _, k := range []string{"HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "ARTEX_EGRESS_PROXY"} {
+		if strings.TrimSpace(os.Getenv(k)) != "" {
+			return true
+		}
+	}
+	return false
 }
